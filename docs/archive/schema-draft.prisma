@@ -1,0 +1,701 @@
+// Mafkura's Arena — database schema (PostgreSQL). Vaqtlar UTC da saqlanadi.
+// Muhim invariantlar docs/DATABASE.md da; partial-unique va CHECK/trigger larni
+// migration (raw SQL) orqali qo'shamiz.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────── Enums ─────────
+enum UserStatus {
+  PENDING_EMAIL
+  PENDING_DOCUMENT
+  ACTIVE
+  DOC_REJECTED
+  BLOCKED
+  DELETION_PENDING
+  DELETED
+}
+enum DocStatus {
+  NOT_SUBMITTED
+  PENDING
+  APPROVED
+  REJECTED
+}
+enum Difficulty {
+  EASY
+  MEDIUM
+  HARD
+}
+enum PackType {
+  MAIN
+  VERIFICATION
+}
+enum AttemptKind {
+  MAIN
+  REPLAY
+  VERIFICATION
+}
+enum AttemptStatus {
+  IN_PROGRESS
+  PAUSED
+  FINISHED
+}
+enum AnswerStatus {
+  OPEN
+  CORRECT
+  WRONG
+  PENDING_REVIEW
+  UNANSWERED
+}
+enum ReviewDecision {
+  CORRECT
+  WRONG
+}
+enum ComplaintStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+enum LedgerSource {
+  QUIZ_MAIN
+  QUIZ_REPLAY
+  COMPLAINT_APPROVED
+  ADMIN_ADJUSTMENT
+  CHEAT_PENALTY
+  CHEAT_PENALTY_REFUND
+  REVIEW_RESOLVED
+}
+enum CheatEventType {
+  VISIBILITY_HIDDEN
+  WINDOW_BLUR
+  OFFLINE
+  HEARTBEAT_GAP
+}
+enum CertKind {
+  POINTS_3000
+  POINTS_7500
+  CYCLE
+}
+enum CertStatus {
+  ACTIVE
+  PENDING_REVIEW
+}
+enum CertTier {
+  GOLD
+  SILVER
+  BRONZE
+}
+enum CycleStatus {
+  ACTIVE
+  REST
+  CLOSED
+}
+enum ActivityStatus {
+  IN_PROGRESS
+  COMPLETED
+  EXPIRED_FROZEN
+  EXPIRED_BROKEN
+}
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+  CANCELLED
+}
+enum Channel {
+  EMAIL
+}
+enum AdminRoleKey {
+  HEAD_ADMIN
+  ADMIN
+}
+
+// ───────── Users & verification ─────────
+model User {
+  id            Int        @id @default(autoincrement())
+  publicId      String     @unique @db.VarChar(16) // tasodifiy, ketma-ket emas
+  firstName     String
+  lastName      String
+  email         String     @unique
+  phone         String     @unique
+  passwordHash  String
+  birthDate     DateTime   @db.Date
+  status        UserStatus @default(PENDING_EMAIL)
+  emailVerifiedAt DateTime?
+  phoneVerifiedAt DateTime?
+  tosVersion    String
+  privacyVersion String
+  tosAcceptedAt DateTime
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  profile       UserProfile?
+  verification  UserVerification?
+  attempts      VerificationAttempt[]
+  score         UserScore?
+  ledger        ScoreLedger[]
+  quizAttempts  QuizAttempt[]
+  complaints    AnswerComplaint[]
+  certificates  Certificate[]
+  cycles        TenDayCycle[]
+  streak        DailyStreak?
+  streakRuns    StreakRun[]
+  activities    DailyStreakActivity[]
+  freezes       StreakFreeze[]
+  achievements  UserAchievement[]
+  notifications Notification[]
+  nameRequests  NameChangeRequest[]
+  deletion      AccountDeletionRequest[]
+  appeals       AntiCheatAppeal[]
+
+  @@index([status])
+}
+
+model UserProfile {
+  userId        Int     @id
+  bio           String? @db.VarChar(200)
+  avatarKey     String?
+  avatarPublic  Boolean @default(false)
+  showCertificates Boolean @default(true)
+  showAchievements Boolean @default(true)
+  user          User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UserVerification {
+  userId     Int       @id
+  docStatus  DocStatus @default(NOT_SUBMITTED)
+  attemptsUsed Int     @default(0)
+  extraAttempts Int    @default(0) // admin bergan qo'shimcha imkoniyat
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationAttempt {
+  id          Int       @id @default(autoincrement())
+  userId      Int
+  attemptNo   Int
+  status      DocStatus @default(PENDING)
+  rejectReason String?
+  submittedAt DateTime  @default(now())
+  // 4 soatlik muddat FAOL vaqt bo'yicha hisoblanadi (01:00–11:00 to'xtaydi)
+  activeSecondsLeft Int @default(14400)
+  reviewedAt  DateTime?
+  reviewedBy  Int?
+  user        User      @relation(fields: [userId], references: [id])
+  reviewer    Admin?    @relation(fields: [reviewedBy], references: [id])
+  documents   VerificationDocument[]
+  @@unique([userId, attemptNo])
+  @@index([status, submittedAt])
+}
+
+model VerificationDocument {
+  id           Int      @id @default(autoincrement())
+  attemptId    Int
+  storageKey   String   @unique // private storage kaliti; public URL yo'q
+  mime         String
+  sizeBytes    Int
+  sha256       String
+  retentionUntil DateTime // tasdiqlangan: +90 kun, rad etilgan: +30 kun (qonun bilan tekshiriladi)
+  deletedAt    DateTime?
+  createdAt    DateTime @default(now())
+  attempt      VerificationAttempt @relation(fields: [attemptId], references: [id])
+  @@index([retentionUntil, deletedAt])
+}
+
+// ───────── Admins & RBAC ─────────
+model Admin {
+  id           Int      @id @default(autoincrement())
+  email        String   @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  roleId       Int
+  active       Boolean  @default(true)
+  totpSecret   String?  // keyinchalik 2FA uchun joy
+  createdAt    DateTime @default(now())
+  role         Role     @relation(fields: [roleId], references: [id])
+  auditLogs    AdminAuditLog[]
+  reviewedVerifications VerificationAttempt[]
+  reviews      AnswerReview[]
+  complaintsHandled AnswerComplaint[]
+  appealsHandled AntiCheatAppeal[]
+  nameRequestsHandled NameChangeRequest[]
+}
+
+model Role {
+  id     Int          @id @default(autoincrement())
+  key    AdminRoleKey @unique
+  admins Admin[]
+  permissions RolePermission[]
+}
+
+model Permission {
+  id    Int    @id @default(autoincrement())
+  key   String @unique // masalan: question.write, document.view
+  roles RolePermission[]
+}
+
+model RolePermission {
+  roleId       Int
+  permissionId Int
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  @@id([roleId, permissionId])
+}
+
+// ───────── Question bank ─────────
+model Question {
+  id          Int        @id @default(autoincrement())
+  text        String
+  correctAnswer String
+  explanation String
+  category    String
+  difficulty  Difficulty
+  // ball qiymati qiyinlikdan kelib chiqadi (EASY 10, MEDIUM 20, HARD 30); sozlamada saqlanadi
+  points      Int
+  active      Boolean    @default(true)
+  deletedAt   DateTime?
+  createdBy   Int?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  variants    QuestionVariant[]
+  packs       PackQuestion[]
+  @@index([category, difficulty])
+}
+
+model QuestionVariant {
+  id         Int      @id @default(autoincrement())
+  questionId Int
+  text       String
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  @@index([questionId])
+}
+
+model QuestionPack {
+  id          Int      @id @default(autoincrement())
+  type        PackType @default(MAIN)
+  title       String
+  packDate    DateTime? @db.Date
+  published   Boolean  @default(false)
+  publishedAt DateTime?
+  createdAt   DateTime @default(now())
+  questions   PackQuestion[]
+  attempts    QuizAttempt[]
+  cycleSelections CyclePackSelection[]
+  @@index([type, packDate])
+}
+
+model PackQuestion {
+  packId     Int
+  questionId Int
+  position   Int
+  pack       QuestionPack @relation(fields: [packId], references: [id], onDelete: Cascade)
+  question   Question     @relation(fields: [questionId], references: [id])
+  @@id([packId, questionId])
+  @@unique([packId, position])
+}
+
+// ───────── Quiz engine ─────────
+model QuizAttempt {
+  id        Int           @id @default(autoincrement())
+  userId    Int
+  packId    Int
+  kind      AttemptKind
+  status    AttemptStatus @default(IN_PROGRESS)
+  // MAIN uchun = packId, boshqalar uchun NULL → @@unique faqat MAIN ni cheklaydi
+  mainLockPackId Int?
+  cycleId   Int?          // MAIN urinish qaysi 10 kunlik davrga tegishli
+  startedAt DateTime      @default(now())
+  finishedAt DateTime?
+  rawPoints Int           @default(0)
+  penaltyPoints Int       @default(0)
+  cheatEventCount Int     @default(0)
+  penaltyAppliedAt DateTime?
+  user      User          @relation(fields: [userId], references: [id])
+  pack      QuestionPack  @relation(fields: [packId], references: [id])
+  cycle     TenDayCycle?  @relation(fields: [cycleId], references: [id])
+  answers   QuizAnswer[]
+  events    AntiCheatEvent[]
+  appeals   AntiCheatAppeal[]
+  @@unique([userId, mainLockPackId])
+  @@index([userId, packId])
+  @@index([cycleId])
+}
+
+model QuizAnswer {
+  id         Int          @id @default(autoincrement())
+  attemptId  Int
+  position   Int
+  questionId Int
+  // O'zgarmas snapshot: matn, to'g'ri javob, variantlar, izoh, ball
+  snapshot   Json
+  status     AnswerStatus @default(OPEN)
+  openedAt   DateTime?
+  deadlineAt DateTime?    // serverdagi 60 soniyalik muddat
+  submittedText String?
+  answeredAt DateTime?
+  awardedPoints Int       @default(0)
+  attempt    QuizAttempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  review     AnswerReview?
+  complaint  AnswerComplaint?
+  @@unique([attemptId, position])
+  @@index([status, deadlineAt])
+}
+
+model AnswerReview {
+  id         Int       @id @default(autoincrement())
+  answerId   Int       @unique
+  aiVerdict  String?
+  aiConfidence Float?
+  decision   ReviewDecision?
+  decidedBy  Int?
+  decidedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  answer     QuizAnswer @relation(fields: [answerId], references: [id], onDelete: Cascade)
+  admin      Admin?    @relation(fields: [decidedBy], references: [id])
+  @@index([decision])
+}
+
+model AnswerComplaint {
+  id         Int       @id @default(autoincrement())
+  userId     Int
+  answerId   Int       @unique // har savol uchun bitta e'tiroz
+  proposedAnswer String
+  comment    String?
+  status     ComplaintStatus @default(PENDING)
+  decidedBy  Int?
+  decidedAt  DateTime?
+  rejectReason String?
+  createdAt  DateTime  @default(now())
+  user       User       @relation(fields: [userId], references: [id])
+  answer     QuizAnswer @relation(fields: [answerId], references: [id])
+  admin      Admin?     @relation(fields: [decidedBy], references: [id])
+  @@index([status, createdAt])
+}
+
+model AntiCheatEvent {
+  id         Int            @id @default(autoincrement())
+  attemptId  Int
+  type       CheatEventType
+  dedupKey   String         // bir hodisa bir necha browser eventidan ikki marta sanalmasin
+  occurredAt DateTime
+  source     String         // client | heartbeat
+  meta       Json?
+  counted    Boolean        @default(true)
+  attempt    QuizAttempt    @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  @@unique([attemptId, dedupKey])
+}
+
+model AntiCheatAppeal {
+  id         Int       @id @default(autoincrement())
+  attemptId  Int
+  userId     Int
+  seq        Int       // 1 yoki 2 (maksimal 2 ta)
+  reason     String
+  status     ComplaintStatus @default(PENDING)
+  decidedBy  Int?
+  decidedAt  DateTime?
+  rejectReason String?
+  createdAt  DateTime  @default(now())
+  attempt    QuizAttempt @relation(fields: [attemptId], references: [id])
+  user       User        @relation(fields: [userId], references: [id])
+  admin      Admin?      @relation(fields: [decidedBy], references: [id])
+  @@unique([attemptId, seq])
+}
+
+// ───────── Score ─────────
+// ScoreLedger append-only (UPDATE/DELETE migration triggerida taqiqlanadi)
+model ScoreLedger {
+  id             BigInt       @id @default(autoincrement())
+  userId         Int
+  amount         Int          // manfiy bo'lishi mumkin (jarima)
+  source         LedgerSource
+  reason         String
+  refType        String?
+  refId          String?
+  idempotencyKey String       @unique
+  createdAt      DateTime     @default(now())
+  user           User         @relation(fields: [userId], references: [id])
+  @@index([userId, createdAt])
+}
+
+// Ledger yig'indisi keshi: ledger yozuvi bilan BIR tranzaksiyada yangilanadi
+model UserScore {
+  userId    Int      @id
+  total     Int      @default(0)
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id])
+  @@index([total(sort: Desc)])
+}
+
+// ───────── Certificates ─────────
+model Certificate {
+  id        Int        @id @default(autoincrement())
+  userId    Int
+  kind      CertKind
+  cycleId   Int?
+  publicCode String    @unique // QR / ommaviy tekshiruv uchun noyob ID
+  dedupKey  String     @unique // points:3000:{userId} | cycle:{cycleId} — idempotent berish
+  status    CertStatus @default(ACTIVE)
+  issuedAt  DateTime   @default(now())
+  user      User       @relation(fields: [userId], references: [id])
+  cycle     TenDayCycle? @relation(fields: [cycleId], references: [id])
+  versions  CertificateVersion[]
+  verifications CertificateVerification[]
+  @@index([userId])
+}
+
+model CertificateVersion {
+  id            Int      @id @default(autoincrement())
+  certificateId Int
+  version       Int
+  tier          CertTier?
+  correctCount  Int?
+  totalQuestions Int?    // 300
+  holderName    String   // sertifikat berilgan paytdagi ism (hisob o'chsa ham tekshiruv ishlaydi)
+  snapshot      Json
+  pdfKey        String?
+  reason        String?  // masalan: e'tiroz tasdiqlandi → qayta hisob
+  createdAt     DateTime @default(now())
+  certificate   Certificate @relation(fields: [certificateId], references: [id])
+  @@unique([certificateId, version])
+}
+
+model CertificateVerification {
+  id            Int      @id @default(autoincrement())
+  certificateId Int
+  at            DateTime @default(now())
+  ipHash        String?
+  certificate   Certificate @relation(fields: [certificateId], references: [id])
+}
+
+model TenDayCycle {
+  id           Int         @id @default(autoincrement())
+  userId       Int
+  seq          Int
+  startsAt     DateTime
+  activeEndsAt DateTime    // startsAt + 10 kun
+  restEndsAt   DateTime    // activeEndsAt + 2 kun
+  status       CycleStatus @default(ACTIVE)
+  closedAt     DateTime?
+  user         User        @relation(fields: [userId], references: [id])
+  selections   CyclePackSelection[]
+  attempts     QuizAttempt[]
+  certificates Certificate[]
+  @@unique([userId, seq])
+  @@index([status, activeEndsAt])
+}
+
+model CyclePackSelection {
+  cycleId   Int
+  packId    Int
+  slot      Int       // 1..10
+  lockedAt  DateTime? // urinish boshlangach almashtirib bo'lmaydi
+  cycle     TenDayCycle  @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+  pack      QuestionPack @relation(fields: [packId], references: [id])
+  @@id([cycleId, packId])
+  @@unique([cycleId, slot])
+}
+
+// ───────── Streak ─────────
+model DailyStreak {
+  userId       Int      @id
+  current      Int      @default(0)
+  longest      Int      @default(0)
+  freezeCycleStartedAt DateTime? // birinchi streak boshlangan paytdan; uzilish qayta boshlamaydi
+  lastRunStartedAt DateTime?
+  user         User     @relation(fields: [userId], references: [id])
+}
+
+model StreakRun {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  startedAt DateTime
+  endedAt   DateTime?
+  length    Int       @default(0)
+  user      User      @relation(fields: [userId], references: [id])
+  @@index([userId])
+}
+
+model DailyStreakActivity {
+  id          Int            @id @default(autoincrement())
+  userId      Int
+  startedAt   DateTime
+  deadlineAt  DateTime       // startedAt + 24 soat
+  completedAt DateTime?
+  status      ActivityStatus @default(IN_PROGRESS)
+  user        User           @relation(fields: [userId], references: [id])
+  questions   StreakQuestion[]
+  freeze      StreakFreeze?
+  @@index([userId, startedAt])
+  @@index([status, deadlineAt])
+}
+
+model StreakQuestion {
+  id         Int      @id @default(autoincrement())
+  activityId Int
+  position   Int
+  questionId Int
+  snapshot   Json
+  answerText String?
+  isCorrect  Boolean?
+  answeredAt DateTime?
+  activity   DailyStreakActivity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+  @@unique([activityId, position])
+}
+
+model StreakFreeze {
+  id         Int      @id @default(autoincrement())
+  userId     Int
+  cycleIndex Int      // 15 kunlik sikl tartib raqami
+  activityId Int      @unique
+  usedAt     DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id])
+  activity   DailyStreakActivity @relation(fields: [activityId], references: [id])
+  @@index([userId, cycleIndex]) // sikl uchun maksimal 2 ta — servis + tranzaksiya
+}
+
+// ───────── Achievements ─────────
+model Achievement {
+  id    Int    @id @default(autoincrement())
+  key   String @unique // streak_3, streak_7, ..., perfect_series
+  title String
+  users UserAchievement[]
+}
+
+model UserAchievement {
+  userId        Int
+  achievementId Int
+  unlockedAt    DateTime @default(now())
+  user          User        @relation(fields: [userId], references: [id])
+  achievement   Achievement @relation(fields: [achievementId], references: [id])
+  @@id([userId, achievementId])
+}
+
+// ───────── Notifications & jobs ─────────
+model Notification {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  type      String
+  title     String
+  body      String
+  dedupKey  String   @unique
+  readAt    DateTime?
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id])
+  @@index([userId, createdAt])
+}
+
+// Persistent outbox: restartdan keyin yo'qolmaydi, dedupKey takroriy yuborishni to'sadi
+model NotificationOutbox {
+  id        Int          @id @default(autoincrement())
+  channel   Channel      @default(EMAIL)
+  userId    Int?
+  dedupKey  String       @unique
+  payload   Json
+  status    OutboxStatus @default(PENDING)
+  runAt     DateTime
+  expiresAt DateTime?    // eskirgan eslatma yuborilmaydi (qayta hisoblanadi)
+  attempts  Int          @default(0)
+  lockedAt  DateTime?
+  sentAt    DateTime?
+  lastError String?
+  createdAt DateTime     @default(now())
+  @@index([status, runAt])
+}
+
+// ───────── Admin workflows & audit ─────────
+model NameChangeRequest {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  newFirstName String
+  newLastName  String
+  reason    String
+  status    ComplaintStatus @default(PENDING)
+  decidedBy Int?
+  decidedAt DateTime?
+  rejectReason String?
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id])
+  admin     Admin?   @relation(fields: [decidedBy], references: [id])
+}
+
+model AccountDeletionRequest {
+  id          Int      @id @default(autoincrement())
+  userId      Int
+  requestedAt DateTime @default(now())
+  executeAfter DateTime // requestedAt + 7 kun
+  cancelledAt DateTime?
+  executedAt  DateTime?
+  user        User     @relation(fields: [userId], references: [id])
+  @@index([executeAfter])
+}
+
+// Append-only: UPDATE/DELETE ruxsati DB darajasida olib tashlanadi (migration)
+model AdminAuditLog {
+  id         BigInt   @id @default(autoincrement())
+  adminId    Int
+  action     String
+  objectType String
+  objectId   String
+  oldValue   Json?
+  newValue   Json?
+  reason     String?
+  createdAt  DateTime @default(now())
+  admin      Admin    @relation(fields: [adminId], references: [id])
+  @@index([objectType, objectId])
+  @@index([adminId, createdAt])
+}
+
+model SystemSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// ───────── Auth (Phase 2) ─────────
+enum CodeChannel {
+  EMAIL
+  PHONE
+}
+
+// Bir martalik tasdiqlash kodlari: faqat HMAC xesh saqlanadi
+model VerificationCode {
+  id         Int         @id @default(autoincrement())
+  userId     Int
+  channel    CodeChannel
+  codeHash   String
+  expiresAt  DateTime
+  attempts   Int         @default(0)
+  consumedAt DateTime?
+  createdAt  DateTime    @default(now())
+  @@index([userId, channel, createdAt])
+}
+
+// Server tomonidagi sessiya (httpOnly cookie). Token xeshi saqlanadi.
+model Session {
+  id        Int       @id @default(autoincrement())
+  userId    Int?
+  adminId   Int?
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  ip        String?
+  userAgent String?
+  createdAt DateTime  @default(now())
+  @@index([userId])
+  @@index([adminId])
+}
+
+model LoginThrottle {
+  key         String    @id
+  failures    Int       @default(0)
+  lockedUntil DateTime?
+  updatedAt   DateTime  @updatedAt
+}
