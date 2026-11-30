@@ -64,3 +64,4 @@ TEST_DATABASE_URL=postgresql://user:pass@localhost:5432/mafkura_arena_test npm t
 ```
 
 E2E test bazasi faqat test uchun bo'lishi kerak: suite public schema'ni tozalaydi.
+# MAFKURA-ARENA-HALFFULL
